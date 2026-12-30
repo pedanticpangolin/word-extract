@@ -190,7 +190,9 @@ def project(
     # by search and the scan stops at the range's end: projecting a paragraph costs that
     # paragraph, not the whole part (a range per paragraph would otherwise be quadratic).
     first = bisect_right(stream.spans, start, key=lambda span: span.end)
-    for span in stream.spans[first:]:
+    spans = stream.spans
+    for index in range(first, len(spans)):  # not a slice: that copies the rest of the part
+        span = spans[index]
         if span.start >= stop:
             break
         low = max(span.start, start)

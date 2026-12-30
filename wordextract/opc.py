@@ -25,7 +25,9 @@ its id and a span address never encodes a zip path.
 """
 from __future__ import annotations
 
+import errno
 import posixpath
+import re
 import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -99,6 +101,14 @@ RT_COMMENTS_EXTENDED = "http://schemas.microsoft.com/office/2011/relationships/c
 CT_DOCUMENT = "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"
 CT_COMMENTS_EXTENDED = "application/vnd.openxmlformats-officedocument.wordprocessingml.commentsExtended+xml"
 
+#: Relationship types whose target is XML by definition.
+_XML_REL_TYPES = frozenset(
+    {
+        RT_OFFICE_DOCUMENT, RT_STYLES, RT_NUMBERING, RT_SETTINGS, RT_COMMENTS,
+        RT_COMMENTS_EXTENDED, RT_FOOTNOTES, RT_ENDNOTES, RT_HEADER, RT_FOOTER,
+    }
+)
+
 CONTENT_TYPES_PART = "[Content_Types].xml"
 PACKAGE_RELS_PART = "_rels/.rels"
 
@@ -118,6 +128,28 @@ class OpcError(Exception):
 #: small enough that a zip bomb is refused before it is read into memory.
 MAX_TOTAL_BYTES = 256 * 1024 * 1024
 MAX_MEMBER_BYTES = 64 * 1024 * 1024
+#: Ceiling on the ``<`` bytes of all parsed XML parts together, counted **before** parsing:
+#: every element costs at least one, so it bounds the tree the parser may build (a 92 KB zip
+#: of empty paragraphs otherwise needs gigabytes). A heavily formatted thousand-page document
+#: is around one million; the 64 MB member cap holds one real part to about three million.
+MAX_MARKUP = 4_000_000
+
+#: Declared encodings the byte scan below can read: ASCII-compatible ones only. UTF-16 is
+#: recognised by its first bytes and decoded. Anything else (UTF-7, EBCDIC, UTF-32, ...)
+#: could hide a DOCTYPE or a ``<`` from a scan, and OOXML asks for UTF-8 or UTF-16.
+_ASCII_COMPATIBLE = re.compile(r"utf-?8|us-ascii|ascii|iso-8859-\d+|windows-125\d", re.I)
+_DECLARED = re.compile(rb"""^<\?xml[^>]*?\sencoding\s*=\s*["']([^"']*)["']""")
+
+#: Part names safe to repeat in a message. A name outside this list is the sender's text.
+_CONVENTIONAL_PART = re.compile(
+    r"\[Content_Types\]\.xml|_rels/\.rels|word/(?:_rels/)?"
+    r"(?:document|styles|numbering|settings|comments|commentsExtended|footnotes|endnotes|"
+    r"header\d{0,4}|footer\d{0,4})\.xml(?:\.rels)?"
+)
+
+
+def _safe_part_name(name: str) -> str:
+    return name if _CONVENTIONAL_PART.fullmatch(name) else "a package part"
 
 _SAFE_PARSER = etree.XMLParser(
     resolve_entities=False,
@@ -129,14 +161,48 @@ _SAFE_PARSER = etree.XMLParser(
 )
 
 
+def _scannable(data: bytes, name: str) -> bytes:
+    """``data`` as ASCII-compatible bytes a declaration scan can trust, else an OpcError."""
+    if data.startswith((b"\xff\xfe", b"\xfe\xff")) or b"\x00" in data[:4]:
+        if data.startswith((b"\xff\xfe", b"\xfe\xff")):
+            codec = "utf-16"
+        else:
+            codec = "utf-16-be" if data.startswith(b"\x00") else "utf-16-le"
+        try:
+            return data.decode(codec).encode("utf-8")
+        except UnicodeError:
+            raise OpcError(f"{name}: not well-formed XML (invalid UTF-16)") from None
+    body = data.removeprefix(b"\xef\xbb\xbf")
+    if body and not body.lstrip().startswith(b"<"):
+        raise OpcError(f"{name}: not well-formed XML (no markup at the start)")
+    declared = _DECLARED.match(body)
+    if declared and not _ASCII_COMPATIBLE.fullmatch(declared[1].decode("latin-1")):
+        raise OpcError(f"{name}: unsupported XML encoding (OOXML parts are UTF-8 or UTF-16)")
+    return body
+
+
 def parse_xml(data: bytes, *, name: str = "<xml>") -> etree._Element:
-    """Parse one XML part with the hardened parser; malformed or DTD input is an OpcError."""
-    if b"<!DOCTYPE" in data or b"<!ENTITY" in data:
+    """Parse one XML part with the hardened parser; malformed or DTD input is an OpcError.
+
+    The message names the position and libxml2's error code, never its text: that text
+    quotes names out of the document.
+    """
+    text = _scannable(data, name)
+    if b"<!DOCTYPE" in text or b"<!ENTITY" in text:
         raise OpcError(f"{name}: a DOCTYPE/ENTITY declaration is not allowed in an OOXML part")
     try:
-        return etree.fromstring(data, parser=_SAFE_PARSER)
+        root = etree.fromstring(data, parser=_SAFE_PARSER)
     except etree.XMLSyntaxError as exc:
-        raise OpcError(f"{name}: not well-formed XML ({exc})") from exc
+        line, column = exc.position
+        code = exc.error_log.last_error.type_name if exc.error_log.last_error else "unknown"
+        raise OpcError(
+            f"{name}: not well-formed XML (line {line}, column {column}, {code})"
+        ) from None
+    except (etree.LxmlError, ValueError) as exc:
+        raise OpcError(f"{name}: not well-formed XML ({type(exc).__name__})") from None
+    if root.getroottree().docinfo.doctype:
+        raise OpcError(f"{name}: a DOCTYPE/ENTITY declaration is not allowed in an OOXML part")
+    return root
 
 
 # --- namespace helpers -------------------------------------------------------
@@ -289,6 +355,19 @@ def resolve_target(source_part: str | None, target: str) -> str:
     return posixpath.normpath(posixpath.join(base, target))
 
 
+def _unreadable(exc: Exception, message: str) -> Exception:
+    """What to raise for ``exc`` from zipfile: an OpcError, unless it is not the file's fault.
+
+    Running out of memory and a failing disk say nothing about the document. ``EINVAL`` is
+    how a bad central-directory offset surfaces (a seek before the start of the file).
+    """
+    if isinstance(exc, MemoryError) or (
+        isinstance(exc, OSError) and exc.errno not in (None, errno.EINVAL)
+    ):
+        return exc
+    return OpcError(f"{message} ({type(exc).__name__})")
+
+
 class Package:
     """A ``.docx`` read as OPC: reachable parts, their rels and their content types.
 
@@ -305,30 +384,38 @@ class Package:
         max_member_bytes: int = MAX_MEMBER_BYTES,
     ):
         self.path = Path(path)
-        try:
-            archive = zipfile.ZipFile(self.path)
-        except zipfile.BadZipFile as exc:
-            raise OpcError(f"{self.path}: not a zip package ({exc})") from exc
-        with archive:
-            infos = [i for i in archive.infolist() if not i.filename.endswith("/")]
-            self.names: tuple[str, ...] = tuple(i.filename for i in infos)
-            if sum(i.file_size for i in infos) > max_total_bytes:
-                raise OpcError(f"{self.path}: package expands past {max_total_bytes} bytes")
-            self._members: dict[str, bytes] = {}
-            total = 0
-            for info in infos:
-                # read with a hard limit, and surface a corrupt member as an OpcError
-                try:
-                    with archive.open(info) as handle:
-                        data = handle.read(max_member_bytes + 1)
-                except (zipfile.BadZipFile, NotImplementedError, RuntimeError) as exc:
-                    raise OpcError(f"{self.path}: cannot read member {info.filename} ({exc})") from exc
-                if len(data) > max_member_bytes:
-                    raise OpcError(f"{self.path}: member {info.filename} exceeds {max_member_bytes} bytes")
-                total += len(data)
-                if total > max_total_bytes:
-                    raise OpcError(f"{self.path}: package expands past {max_total_bytes} bytes")
-                self._members[info.filename] = data
+        label = self.path.name
+        self._markup = 0
+        # Opened here so that a missing or unreadable file stays an OSError, and everything
+        # zipfile raises about the *contents* becomes an OpcError.
+        with open(self.path, "rb") as stream:
+            try:
+                archive = zipfile.ZipFile(stream)
+            except Exception as exc:
+                raise _unreadable(exc, f"{label}: not a zip package") from None
+            with archive:
+                infos = [i for i in archive.infolist() if not i.filename.endswith("/")]
+                self.names: tuple[str, ...] = tuple(i.filename for i in infos)
+                if sum(i.file_size for i in infos) > max_total_bytes:
+                    raise OpcError(f"{label}: package expands past {max_total_bytes} bytes")
+                self._members: dict[str, bytes] = {}
+                total = 0
+                for index, info in enumerate(infos):
+                    member = f"member #{index}"
+                    if _CONVENTIONAL_PART.fullmatch(info.filename):
+                        member = f"member {info.filename}"
+                    # read with a hard limit, and surface a corrupt member as an OpcError
+                    try:
+                        with archive.open(info) as handle:
+                            data = handle.read(max_member_bytes + 1)
+                    except Exception as exc:
+                        raise _unreadable(exc, f"{label}: cannot read {member}") from None
+                    if len(data) > max_member_bytes:
+                        raise OpcError(f"{label}: {member} exceeds {max_member_bytes} bytes")
+                    total += len(data)
+                    if total > max_total_bytes:
+                        raise OpcError(f"{label}: package expands past {max_total_bytes} bytes")
+                    self._members[info.filename] = data
         self.content_types = self._read_content_types()
         self._rels: dict[str | None, tuple[Relationship, ...]] = {}
         self.parts: dict[str, Part] = {}
@@ -340,8 +427,8 @@ class Package:
     def _read_content_types(self) -> ContentTypes:
         raw = self._members.get(CONTENT_TYPES_PART)
         if raw is None:
-            raise OpcError(f"{self.path}: no {CONTENT_TYPES_PART}")
-        root = parse_xml(raw, name=CONTENT_TYPES_PART)
+            raise OpcError(f"{self.path.name}: no {CONTENT_TYPES_PART}")
+        root = self._parse(raw, CONTENT_TYPES_PART)
         defaults: dict[str, str] = {}
         overrides: dict[str, str] = {}
         for element in root.iter():
@@ -354,6 +441,13 @@ class Package:
                 overrides[element.get("PartName", "").lstrip("/")] = element.get("ContentType", "")
         return ContentTypes(defaults=defaults, overrides=overrides)
 
+    def _parse(self, data: bytes, name: str) -> etree._Element:
+        """:func:`parse_xml`, after charging the part against :data:`MAX_MARKUP`."""
+        self._markup += data.count(b"<")
+        if self._markup > MAX_MARKUP:
+            raise OpcError(f"{self.path.name}: more than {MAX_MARKUP} XML tags in the package")
+        return parse_xml(data, name=name)
+
     def relationships(self, source: str | None = None) -> tuple[Relationship, ...]:
         """The relationships of ``source``, or of the package root when ``None``."""
         if source not in self._rels:
@@ -363,7 +457,8 @@ class Package:
         return self._rels[source]
 
     def _parse_rels(self, source: str | None, raw: bytes) -> tuple[Relationship, ...]:
-        root = parse_xml(raw, name=f"rels of {source or 'package'}")
+        of = "package" if source is None else _safe_part_name(source)
+        root = self._parse(raw, f"rels of {of}")
         out: list[Relationship] = []
         for element in root.iter():
             if not isinstance(element.tag, str):
@@ -417,7 +512,10 @@ class Package:
 
         for name, part_id in part_id_of.items():
             data = self._members[name]
-            tree = parse_xml(data, name=name) if self._is_xml_name(name) else None
+            # A wordprocessing part is XML whatever it is called: skipping it for its
+            # suffix would drop its text with nothing recorded.
+            is_xml = self._is_xml_name(name) or rel_type_of[name] in _XML_REL_TYPES
+            tree = self._parse(data, _safe_part_name(name)) if is_xml else None
             self.parts[name] = Part(
                 part_id=part_id,
                 name=name,
@@ -429,7 +527,7 @@ class Package:
 
     @staticmethod
     def _is_xml_name(name: str) -> bool:
-        return name.endswith(XML_SUFFIXES)
+        return name.lower().endswith(XML_SUFFIXES)
 
     # -- lookup ---------------------------------------------------------------
 
@@ -475,7 +573,12 @@ class Package:
         if self._document is None:
             part = self.related(RT_OFFICE_DOCUMENT, None)
             if part is None:
-                raise OpcError(f"{self.path}: no officeDocument relationship")
+                raise OpcError(f"{self.path.name}: no officeDocument relationship")
+            root = part.tree
+            if not is_w(root, "document") or not any(is_w(child, "body") for child in root):
+                raise OpcError(
+                    f"{self.path.name}: the main part is not a w:document with a w:body"
+                )
             self._document = part
         return self._document
 

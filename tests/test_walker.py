@@ -247,6 +247,10 @@ WALKER_OWNED_GAPS = {
     "dangling_comment_parent",
 }
 
+#: Walker-owned ids only hostile or malformed input produces: no committed fixture carries
+#: one, and ``tests/test_input_limits.py`` covers each with a built document.
+INPUT_LIMIT_GAPS = {"numbering_value_out_of_range", "invalid_symbol_char"}
+
 
 @pytest.mark.parametrize("name", MODEL_NAMES)
 def test_walker_gaps_are_the_ones_the_sidecar_names_for_walker_owned_ids(name):
@@ -271,7 +275,7 @@ def test_the_corpus_reports_every_gap_id_the_walker_owns():
 
 def test_the_walker_can_only_report_ids_this_file_counts_as_its_own():
     constants = {name: value for name, value in vars(walker_mod).items() if name.startswith("GAP_")}
-    assert set(constants.values()) == WALKER_OWNED_GAPS
+    assert set(constants.values()) == WALKER_OWNED_GAPS | INPUT_LIMIT_GAPS
 
 
 def test_a_text_box_is_recorded_as_a_gap_not_dropped_silently():
