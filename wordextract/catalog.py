@@ -35,7 +35,7 @@ listed, not only those the latest run happened to use.
 **Read-only, and honest about the gaps.** Nothing here is stored: the catalog is derived from
 what is already there, so it works on a store opened ``read_only=True`` and writes no file. Two
 half-known states are reported rather than rounded off: a document in the archive with no run
-(an ingest whose walk failed leaves the bytes behind) is a row with no views and an empty
+(an ingest that stopped after archiving) is a row with no views and an empty
 ``latest_run_id``, and a run whose bytes are no longer archived carries the empty title. A run
 record that cannot be *decoded* -- written under an older schema, the codec rejecting it rather
 than defaulting new fields -- is not a run this code can use, so it is skipped outright.

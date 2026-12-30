@@ -19,7 +19,7 @@ CHUNKER_VERSION = "1"
 #: The matcher's own version, with the vendored stemmer's version nested inside it (6b): a
 #: new ``stem.py`` must invalidate every key that stemmed anything, so its identity is part
 #: of the matcher's -- the mirror of per-group algorithm choice living in ``term_list_hash``.
-MATCHER_VERSION = f"5+{STEM_ALGORITHM_VERSION}"
+MATCHER_VERSION = f"6+{STEM_ALGORITHM_VERSION}"
 SUMMARIZER_VERSION = "1"
 OUTPUT_SCHEMA_VERSION = "1"
 #: The version of the rendering **format** (Phase 2, Turn 1, bumped in Turn 2): the wrapper
@@ -28,8 +28,8 @@ OUTPUT_SCHEMA_VERSION = "1"
 #: ``pending.EXCERPT_LIMIT`` with ``pending.TRUNCATION_MARKER`` -- so the format version
 #: moves with it, even where the corpus bytes are unchanged. Bump it when the format
 #: changes; it is not part of a summary key (the bytes are), so the bump is a signal to the
-#: ledger and to a reviewer, not a key member.
-RENDER_VERSION = "2"
+#: ledger and to a reviewer, not a key member. 3: ``[[`` in document text is escaped.
+RENDER_VERSION = "3"
 #: The version of the ``pending_changes`` derivation itself (Phase 2, Turn 2): which
 #: revisions a chunk's entries list, in what order, with what excerpt truncation. Like
 #: ``RENDER_VERSION`` it is a ledger/reviewer signal, not a key member -- a summary's key is
@@ -40,7 +40,7 @@ PENDING_VERSION = "1"
 #: results come back. Like ``PENDING_VERSION`` it is a ledger/reviewer signal, not a key
 #: member: nothing is stored under it, and a summary's key is taken over the rendered
 #: bytes, which ranking never touches.
-RANK_VERSION = "1"
+RANK_VERSION = "2"
 #: The roll-up derivation's version and its **key** membership (Phase 2, Turn 4): the fan-in,
 #: the grouping, the rendering of a parent's input from its children, and the tri-state union
 #: that becomes ``has_pending``. Unlike ``PENDING_VERSION``/``RANK_VERSION`` this one is a

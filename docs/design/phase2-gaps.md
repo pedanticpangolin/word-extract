@@ -27,10 +27,10 @@ those still apply and are not repeated here.
 - **No provider is wired.** The canned client is the only client in the repository; a real
   one is named on the command line (`module:attribute`) and configured outside the repo.
   Nothing here has been run against a real model, so summary quality is unmeasured.
-- **Prompt injection is not neutralised.** The rendering passes the document's own text and
-  comments through unescaped (only attribute values are escaped), so a document can contain
-  text that looks like markup or an instruction. The prompts tell the model to treat it as
-  content, which is a mitigation, not a guarantee.
+- **Prompt injection is not neutralised.** The rendering escapes `[[`, so a document cannot
+  forge the chunk markup, but its text and comments can still contain instructions. The
+  prompts tell the model to treat them as content, which is a mitigation, not a guarantee.
+  Roll-up inputs are built from summaries and are not escaped.
 - **A stored rejection counts as a cache hit.** A refused answer is not retried until it is
   evicted (`store.rejections.evict(key)`); there is no command for it yet.
 - **Roll-ups are non-authoritative.** They restate their children and feed routing only. A
@@ -68,7 +68,8 @@ those still apply and are not repeated here.
 ## MCP server
 
 - **Tool results are the document's own text, verbatim.** Chunk text, comments and revision
-  excerpts reach the connected client model unescaped, so a hostile document could try to
+  excerpts reach the connected client model unescaped (only `get_chunk`'s `markup` field
+  escapes `[[`), so a hostile document could try to
   steer it (prompt injection). The tools are read-only and cannot write, but a client should
   treat every result as data and never as instructions.
 - **Results are JSON text, not MCP structured content**; a client parses the string.

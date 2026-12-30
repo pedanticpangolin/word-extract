@@ -1177,8 +1177,8 @@ def test_the_matcher_version_records_the_matcher_and_the_nested_stemmer():
     from wordextract.stem import STEM_ALGORITHM_VERSION
     from wordextract.versions import MATCHER_VERSION
 
-    assert MATCHER_VERSION == "5+" + STEM_ALGORITHM_VERSION
-    assert MATCHER_VERSION == "5+porter-2"
+    assert MATCHER_VERSION == "6+" + STEM_ALGORITHM_VERSION
+    assert MATCHER_VERSION == "6+porter-2"
 
 
 # --- the first-token index finds exactly what the linear scan found ---------------------

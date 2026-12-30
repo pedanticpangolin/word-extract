@@ -546,19 +546,22 @@ def ingest(
     )
     keys = artifact_keys(inputs)
 
+    stored_parse = find_stored(store.parse, keys["parse"])
+    # Walked before anything is archived: a refused document leaves no bytes in the store.
+    parsed = (
+        walk_document(opc.Package(source)) if stored_parse is None else stored_parse.parsed
+    )
+
     raw_seen = inputs.source_content_hash in store.raw_index()
     archive_raw(store.root, source)
     statuses: dict[str, CacheStatus] = {
         "raw": CacheStatus.HIT if raw_seen else CacheStatus.MISS
     }
 
-    stored_parse = find_stored(store.parse, keys["parse"])
     if stored_parse is None:
-        parsed = walk_document(opc.Package(source))
         store.parse.save(ParseArtifact(key=keys["parse"], parsed=parsed))
         statuses["parse"] = CacheStatus.MISS
     else:
-        parsed = stored_parse.parsed
         statuses["parse"] = CacheStatus.HIT
 
     stored_chunks = find_stored(store.chunks, keys["chunks"])

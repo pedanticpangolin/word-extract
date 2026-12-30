@@ -126,6 +126,17 @@ from .views import Projection, project
 #: normalization, so a hyphen **joins** two character runs into one token.
 HYPHENS = frozenset({"\u002d", "\u00ad", "\u2010", "\u2011"})
 
+#: Characters with no width. A reader sees ``rene<U+200B>wal`` as one word, and some scripts
+#: use them between words, so they are read both ways, exactly as a hyphen is.
+ZERO_WIDTH = frozenset(
+    "\u180e\u200b\u200c\u200d\u200e\u200f\u2060\u2061\u2062\u2063\u2064\ufeff"
+)
+
+
+def _joins(char: str) -> bool:
+    """Whether ``char`` joins in one reading and separates in the other."""
+    return char in HYPHENS or char in ZERO_WIDTH
+
 #: ``exact > synonym > stem``, strongest first: the overlap tie-break of D6, and the
 #: reason 6b can add stem entries without touching :func:`_resolve`.
 MATCH_PRECEDENCE: tuple[MatchType, ...] = (MatchType.EXACT, MatchType.SYNONYM, MatchType.STEM)
@@ -164,7 +175,7 @@ def _token_offsets(text: str, split_hyphens: bool = False) -> list[tuple[str, in
     start: int | None = None
     raw: list[str] = []
     for index, char in enumerate(text):
-        if char in HYPHENS and not split_hyphens:
+        if _joins(char) and not split_hyphens:
             continue
         if char.isalnum() or unicodedata.category(char).startswith("M"):
             if start is None:
@@ -434,7 +445,7 @@ def compile_registry(registry: TermRegistry) -> TermIndex:
         targets: tuple[list[_Form], list[_Form]],
         algorithm: str | None,
     ) -> None:
-        hyphenated = any(char in HYPHENS for char in form)
+        hyphenated = any(_joins(char) for char in form)
         for is_split, target in ((False, targets[0]), (True, targets[1])):
             tokens = tokenize(form, split_hyphens=is_split)
             if algorithm is not None:
@@ -880,7 +891,7 @@ def _match_segment(index: TermIndex, segment: str, base: int) -> list[TermMatch]
     skips the second scan entirely.
     """
     by_group: dict[str, list[TermMatch]] = {}
-    has_hyphen = any(char in HYPHENS for char in segment)
+    has_hyphen = any(_joins(char) for char in segment)
     passes = [(False, index._join_first, index._stem_join_first)]
     if has_hyphen:
         passes.append((True, index._split_first, index._stem_split_first))

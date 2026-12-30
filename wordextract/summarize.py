@@ -100,7 +100,7 @@ from .versions import OUTPUT_SCHEMA_VERSION, SUMMARIZER_VERSION
 #: The versioned prompt, by file name. A new prompt is a **new file** (never an edit in
 #: place): a summary names the prompt it was written against by that file's content hash, so
 #: the file a stored summary used has to still be there to replay it.
-PROMPT = "summarize.v1.md"
+PROMPT = "summarize.v2.md"
 
 #: The versioned roll-up prompt, by file name. The same rule as ``PROMPT`` applies, and the
 #: file's content hash is ``rollup_key``'s ``prompt_hash`` member: editing it in place would

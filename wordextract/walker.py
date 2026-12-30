@@ -214,6 +214,8 @@ GAP_UNANCHORED_COMMENT = "unanchored_comment"
 GAP_DANGLING_COMMENT_PARENT = "dangling_comment_parent"
 GAP_NUMBERING_OUT_OF_RANGE = "numbering_value_out_of_range"
 GAP_INVALID_SYMBOL = "invalid_symbol_char"
+GAP_UNTERMINATED_FIELD = "unterminated_field"
+GAP_DUPLICATE_MEMBER = "duplicate_zip_member"
 
 # --- limits on untrusted input (docs/input-robustness-fixes.md) ------------------
 # Past a ``MAX_*`` of the walk the document is refused; past a numbering one the label is
@@ -228,6 +230,9 @@ MAX_MARKS = 250_000
 #: Characters summed over every node that contains them: a node inside five containers is
 #: held six times. Ten million characters of text in nested tables is about fifty million.
 MAX_CONTAINED_TEXT = 256 * 1024 * 1024
+#: Union characters summed over every comment's range: each comment stores its own copy of
+#: the text it is anchored to, so overlapping ranges multiply it.
+MAX_ANCHOR_TEXT = 32 * 1024 * 1024
 #: Nested revision marks. Word nests two or three; every span copies the whole stack.
 MAX_REVISION_DEPTH = 32
 #: Move ranges open at once; each moved run searches them.
@@ -343,7 +348,10 @@ def _sym_text(element: etree._Element) -> str | None:
     try:
         code = int(char, 16)
         # A lone surrogate is a ``str`` that cannot be encoded, so it cannot be stored.
-        return None if 0xD800 <= code <= 0xDFFF else chr(code)
+        if 0xD800 <= code <= 0xDFFF:
+            return None
+        # A newline is content here too, as inside ``w:t``: only a paragraph ends one.
+        return _VERTICAL_TAB if chr(code) in "\r\n" else chr(code)
     except (ValueError, OverflowError):
         return None
 
@@ -1052,12 +1060,19 @@ def _assemble_comments(
     gaps = {GAP_UNANCHORED_COMMENT} if any(m not in named for m in comments.markers) else set()
     hashes: dict[str, int] = {}
     records: list[Comment] = []
+    anchored = 0
     for body in comments.bodies:
         span = comments.ranges.get(body.w_id) if body.w_id is not None else None
         text = text_by_part.get(span[0]) if span is not None else None
         anchor: Span | None = None
         anchor_text = ""
         if span is not None and text is not None:
+            # Charged before clamping and slicing, so it bounds both.
+            anchored += max(0, span[2] - span[1])
+            if anchored > MAX_ANCHOR_TEXT:
+                raise OpcError(
+                    f"more than {MAX_ANCHOR_TEXT} characters of text across comment ranges"
+                )
             start, end = _clamp_anchor(text, span[1], span[2])
             anchor = Span(part_id=span[0], start=start, end=end)
             anchor_text = text[start:end]
@@ -1145,6 +1160,7 @@ class _Walker:
         # One flag per open field: has that field passed its ``separate``?
         self._fields: list[bool] = []
         self._unseparated = 0  # the flags still False, so no text run has to count them
+        self._suppressed = False  # text kept out as instruction, in the open paragraph
 
     def walk(self, root: etree._Element) -> None:
         self._note_unrecorded_revisions(root)
@@ -1216,10 +1232,14 @@ class _Walker:
         self._stack = []
         self._fields = []
         self._unseparated = 0
+        self._suppressed = False
         self._scan = _RunScan()
         self._paragraph_mark_revisions(paragraph)
         self._open_node(kind, paragraph, style=style, level=level, label=label)
         self._walk_inline(paragraph)
+        if self._unseparated and self._suppressed:
+            # A field still waiting for its ``separate`` took text with it.
+            self.gaps.add(GAP_UNTERMINATED_FIELD)
         frame = self._open[-1]
         frame.firing = decide(
             ParagraphFacts(
@@ -1302,6 +1322,8 @@ class _Walker:
             elif local in ("t", "delText"):
                 if not self._unseparated:
                     self._emit(_text_of(child))
+                elif child.text:
+                    self._suppressed = True
             elif local == "fldChar":
                 self._fld_char(wattr(child, "fldCharType"))
             elif local in ("tab", "ptab"):
@@ -1749,7 +1771,7 @@ def walk_package(package: Package) -> tuple[list[UnionStream], list[str]]:
     package resolves them -- and a part reached twice is streamed once.
     """
     streams: list[UnionStream] = []
-    gaps: set[str] = set()
+    gaps: set[str] = {GAP_DUPLICATE_MEMBER} if package.shadowed_members() else set()
     for part in _parts(package):
         stream, part_gaps = walk_part(part)
         gaps |= part_gaps
@@ -1789,7 +1811,7 @@ def walk_document(package: Package) -> ParseResult:
     nodes: list[Node] = []
     revisions: list[Revision] = []
     decisions: list[HeadingDecision] = []
-    gaps: set[str] = set()
+    gaps: set[str] = {GAP_DUPLICATE_MEMBER} if package.shadowed_members() else set()
     for part in _parts(package):
         stream, part_gaps, part_nodes, part_revisions, part_decisions = _walk(
             part, numbering, used_ids, styles, seen_revisions, comments, budget
