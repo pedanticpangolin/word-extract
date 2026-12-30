@@ -157,7 +157,11 @@ _SAFE_PARSER = etree.XMLParser(
     huge_tree=False,
     load_dtd=False,
     dtd_validation=False,
-    remove_comments=False,
+    # An element's ``.text`` stops at its first child node, so a comment or processing
+    # instruction kept in the tree silently cuts ``<w:t>A<!--x-->B</w:t>`` to ``A``. Dropping
+    # both at parse time joins the text again, for every part and every reader.
+    remove_comments=True,
+    remove_pis=True,
 )
 
 

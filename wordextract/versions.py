@@ -13,7 +13,7 @@ from docextract_core import sha256_json
 from .stem import STEM_ALGORITHM_VERSION
 
 TEXTMODEL_VERSION = "2"
-SPEC_PARSER_VERSION = "2"
+SPEC_PARSER_VERSION = "3"
 HEADING_RULESET_VERSION = "2"
 CHUNKER_VERSION = "1"
 #: The matcher's own version, with the vendored stemmer's version nested inside it (6b): a
