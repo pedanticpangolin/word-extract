@@ -403,6 +403,8 @@ class Package:
                 if sum(i.file_size for i in infos) > max_total_bytes:
                     raise OpcError(f"{label}: package expands past {max_total_bytes} bytes")
                 self._members: dict[str, bytes] = {}
+                # Names listed twice with different bytes: the last one is read.
+                self._conflicting: set[str] = set()
                 total = 0
                 for index, info in enumerate(infos):
                     member = f"member #{index}"
@@ -419,6 +421,8 @@ class Package:
                     total += len(data)
                     if total > max_total_bytes:
                         raise OpcError(f"{label}: package expands past {max_total_bytes} bytes")
+                    if self._members.get(info.filename, data) != data:
+                        self._conflicting.add(info.filename)
                     self._members[info.filename] = data
         self.content_types = self._read_content_types()
         self._rels: dict[str | None, tuple[Relationship, ...]] = {}
@@ -534,6 +538,19 @@ class Package:
         return name.lower().endswith(XML_SUFFIXES)
 
     # -- lookup ---------------------------------------------------------------
+
+    def shadowed_members(self) -> tuple[str, ...]:
+        """The names this package reads that the zip holds twice with different bytes.
+
+        The content types, the ``.rels`` parts consulted so far and the reachable parts;
+        a repeated member nothing reads loses nothing and is not listed.
+        """
+        read = {CONTENT_TYPES_PART, *self.parts}
+        read.update(
+            PACKAGE_RELS_PART if source is None else _rels_part_for(source)
+            for source in self._rels
+        )
+        return tuple(sorted(self._conflicting & read))
 
     def part(self, name: str) -> Part | None:
         """A reachable part by package name, or ``None`` if it is not in the graph."""

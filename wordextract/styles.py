@@ -24,7 +24,11 @@ from dataclasses import dataclass
 
 from lxml import etree
 
-from .opc import Part, is_w, wattr
+from .opc import OpcError, Part, is_w, wattr
+
+#: Styles in one ``basedOn`` chain. Word's own chains are a handful; each distinct style a
+#: document uses is resolved along its whole chain. Past this the document is refused.
+MAX_STYLE_CHAIN = 256
 
 
 @dataclass(frozen=True)
@@ -77,6 +81,7 @@ class Styles:
 
     def __init__(self, part: Part | None = None) -> None:
         self._own: dict[str, _Own] = {}
+        self._resolved: dict[str, StyleFacts] = {}
         if part is not None and part.tree is not None:
             for element in part.tree:
                 if isinstance(element.tag, str) and is_w(element, "style"):
@@ -99,26 +104,33 @@ class Styles:
         """``style_id``'s numbering and outline level, inherited along ``basedOn``."""
         if style_id is None or style_id not in self._own:
             return StyleFacts()
+        if style_id in self._resolved:
+            return self._resolved[style_id]
         chain: list[str] = []
+        seen: set[str] = set()
         num_id = ilvl = outline = None
         broken = False
         current: str | None = style_id
         while current is not None:
-            if current in chain:
+            if current in seen:
                 broken = True  # a cycle: stop, and say so
                 break
             own = self._own.get(current)
             if own is None:
                 break  # basedOn names an undefined style: nothing further to inherit
+            if len(chain) >= MAX_STYLE_CHAIN:
+                raise OpcError(f"a style basedOn chain is longer than {MAX_STYLE_CHAIN}")
             chain.append(current)
+            seen.add(current)
             num_id = own.num_id if num_id is None else num_id
             ilvl = own.ilvl if ilvl is None else ilvl
             outline = own.outline_level if outline is None else outline
             current = own.based_on
-        return StyleFacts(
+        facts = self._resolved[style_id] = StyleFacts(
             chain=tuple(chain),
             num_id=num_id,
             ilvl=ilvl,
             outline_level=outline,
             broken=broken,
         )
+        return facts

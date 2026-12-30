@@ -122,3 +122,10 @@ by the slice that reports it.
   labels are affected, never text. Recorded when such a level or value is used.
 - **`invalid_symbol_char`** -- a `w:sym` whose `w:char` is not a Unicode character (a
   surrogate, past U+10FFFF, or not hexadecimal). U+FFFD stands where the symbol was.
+- **`unterminated_field`** -- at the end of a paragraph a field opened by `fldChar begin` was
+  still waiting for its `separate`, and `w:t` / `w:delText` text in that paragraph had been
+  taken as field instruction. That text is **not** in the union. A field whose instruction
+  holds a nested field result and runs on into a later paragraph is reported too.
+- **`duplicate_zip_member`** -- the zip holds a name the parse reads (content types, a
+  `.rels` part or a reachable part) twice with different bytes. The last one was read; what
+  the other holds is in no stream. Identical copies and members nothing reads are not reported.

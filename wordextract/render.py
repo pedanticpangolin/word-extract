@@ -26,10 +26,7 @@ Formats (fixed -- they are what a versioned prompt is written against):
   by ``"\\n"`` in node order.
 * comment context follows the text: one line per comment the chunk holds, sorted by
   ``para_id``, ``[[comment by="<author>" date="<date>" resolved="<true|false|unknown>"]]<anchor
-  text> => <comment text>[[/comment]]`` (the anchor and comment text are the document's own, unescaped: a newline in
-  either spans lines, and a literal ``[[/comment]]`` in the text is not neutralised -- the
-  format escapes attribute values only, so a consumer must not treat the markers as
-  tamper-proof).
+  text> => <comment text>[[/comment]]`` (a newline in either text spans lines).
 * the revision manifest follows that: one line per revision touching the chunk, ordered by
   its first span's union offset and then its id,
   ``[[revision id="..." kind="..." author="..." date="..." group="..."]]<text_excerpt>
@@ -38,9 +35,11 @@ Formats (fixed -- they are what a versioned prompt is written against):
   ``pending.EXCERPT_LIMIT`` characters with ``pending.TRUNCATION_MARKER`` appended when
   longer (the marker is part of the format and pinned by ``RENDER_VERSION``).
 
-Only attribute **values** are escaped (``"`` as ``&quot;``, ``]`` as ``&#93;``); the text
-between the wrappers is the document's own, unaltered -- a summary is keyed by these bytes,
-so escaping the text would change what "the document says" means. The three parts are joined
+In every document-derived string (leaf text, anchor and comment text, excerpts, attribute
+values) ``[[`` is written ``[&#91;``, so every ``[[`` in the output is the renderer's own. An
+``&`` that starts a literal ``&#91;`` or ``&amp;...#91;`` is written ``&amp;``, so the two
+cannot be confused. Attribute values also write ``"`` as ``&quot;`` and ``]`` as ``&#93;``.
+All other text is the document's own. The three parts are joined
 by ``"\\n"``, and an empty part (a chunk with no comments, an empty paragraph) adds no line.
 
 The manifest's entries are Turn 2's ``pending_changes`` (``revision_id``, ``kind``,
@@ -57,6 +56,7 @@ prompt was written against moved -- rather than only showing up as a cache miss.
 """
 from __future__ import annotations
 
+import re
 from bisect import bisect_right
 from typing import Any, Mapping, Sequence
 
@@ -211,8 +211,19 @@ def _pieces(stream: UnionStream, start: int, end: int) -> list[tuple[str, list[s
     return pieces
 
 
+#: A literal ``&#91;`` (or ``&amp;#91;``, ...) in a document, which must stay apart from
+#: the escape :func:`_text` writes.
+_ESCAPE_LOOKALIKE = re.compile(r"&(?=(?:amp;)*#91;)")
+
+
+def _text(value: str) -> str:
+    """Document-derived text with no ``[[`` left in it, so it cannot open a marker."""
+    return _ESCAPE_LOOKALIKE.sub("&amp;", value).replace("[[", "[&#91;")
+
+
 def _wrapped(text: str, stack: Sequence[str], revisions: Mapping[str, Revision]) -> str:
     """``text`` under ``stack``, opened outermost-first and closed innermost-first."""
+    text = _text(text)
     if not stack:
         return text
     opens: list[str] = []
@@ -242,8 +253,8 @@ def _kind_of(ident: str) -> str:
 
 
 def _attr(value: str) -> str:
-    """An attribute value, escaped as the format fixes it: ``"`` and ``]``, and no more."""
-    return value.replace('"', "&quot;").replace("]", "&#93;")
+    """An attribute value: :func:`_text`, then ``"`` and ``]``."""
+    return _text(value).replace('"', "&quot;").replace("]", "&#93;")
 
 
 # --- the comments the chunk holds ------------------------------------------------------
@@ -315,7 +326,7 @@ def _comment_line(comment: Comment) -> str:
     attributes.append(f' resolved="{_RESOLVED[comment.resolved]}"')
     return (
         f"[[comment{''.join(attributes)}]]"
-        f"{comment.anchor_text} => {comment.text}[[/comment]]"
+        f"{_text(comment.anchor_text)} => {_text(comment.text)}[[/comment]]"
     )
 
 
@@ -338,7 +349,8 @@ def _manifest_line(entry: Mapping[str, Any]) -> str:
         attributes.append(f' date="{_attr(str(entry["date"]))}"')
     if entry.get("move_group_id") is not None:
         attributes.append(f' group="{_attr(str(entry["move_group_id"]))}"')
-    return f"[[revision{''.join(attributes)}]]{entry['text_excerpt']}[[/revision]]"
+    excerpt = _text(str(entry["text_excerpt"]))
+    return f"[[revision{''.join(attributes)}]]{excerpt}[[/revision]]"
 
 
 def _value(kind: Any) -> str:

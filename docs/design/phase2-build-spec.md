@@ -103,6 +103,9 @@ text; the tests rebuild text with a helper. Production code needs the same, once
     omitted when `None`; attribute values are escaped (`"` as `&quot;`, `]` as `&#93;`);
     adjacent spans with the identical stack share one wrapper; text with no revision is
     bare; leaves are joined by `"\n"` in node order;
+  - in every document-derived string `[[` is written `[&#91;`, so each `[[` is the
+    renderer's own, and an `&` starting a literal `&#91;` or `&amp;...#91;` is written `&amp;`
+    (render version 3, `docs/robustness-2.md`);
   - revision ids come from the span's ancestor stack and are resolved through
     `ParseResult.revisions`; an id with no record renders `author=""` and is counted;
   - **comment context** follows the text: for each comment that *starts* in the chunk (the

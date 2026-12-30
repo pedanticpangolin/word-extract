@@ -249,7 +249,12 @@ WALKER_OWNED_GAPS = {
 
 #: Walker-owned ids only hostile or malformed input produces: no committed fixture carries
 #: one, and ``tests/test_input_limits.py`` covers each with a built document.
-INPUT_LIMIT_GAPS = {"numbering_value_out_of_range", "invalid_symbol_char"}
+INPUT_LIMIT_GAPS = {
+    "numbering_value_out_of_range",
+    "invalid_symbol_char",
+    "unterminated_field",
+    "duplicate_zip_member",
+}
 
 
 @pytest.mark.parametrize("name", MODEL_NAMES)

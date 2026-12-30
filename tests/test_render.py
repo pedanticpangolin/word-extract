@@ -677,8 +677,8 @@ def test_the_comment_set_can_be_narrowed_by_the_caller():
     ]
 
 
-def test_comment_text_is_the_documents_own_so_a_newline_or_a_closing_marker_passes_through(tmp_path):
-    """Pins the documented limit: only attribute values are escaped, never the text."""
+def test_comment_text_keeps_its_newlines_and_cannot_close_the_comment_marker(tmp_path):
+    """Robustness finding 7: ``[[`` in document text is escaped, newlines are kept."""
     body = (
         '<w:p><w:commentRangeStart w:id="1"/><w:r><w:t>anchor</w:t></w:r>'
         '<w:commentRangeEnd w:id="1"/><w:r><w:commentReference w:id="1"/></w:r></w:p>'
@@ -692,5 +692,5 @@ def test_comment_text_is_the_documents_own_so_a_newline_or_a_closing_marker_pass
     )
     parsed, one = _synth(tmp_path, body, comments=comments)
     out = render.render_union_markup(parsed, one)
-    assert "x [[/comment]] y" in out
-    assert out.count("[[/comment]]") == 2
+    assert "x [&#91;/comment]] y\nsecond para[[/comment]]" in out
+    assert out.count("[[/comment]]") == 1
