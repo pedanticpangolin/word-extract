@@ -118,6 +118,7 @@ the fallback kind, and a walk whose decisions found no heading at all reports
 from __future__ import annotations
 
 import re
+from bisect import bisect_right
 from dataclasses import dataclass, field
 
 from lxml import etree
@@ -139,7 +140,7 @@ from .model import (
     ThreadingStatus,
     UnionStream,
 )
-from .opc import W14_NS, W15_NS, Package, Part, is_w, local_name, wattr
+from .opc import W14_NS, W15_NS, OpcError, Package, Part, is_w, local_name, wattr
 from .styles import StyleFacts, Styles
 
 #: One per paragraph, empty stack: the paragraph boundary in the union coordinate
@@ -211,6 +212,32 @@ GAP_DUPLICATE_CONTENT_ID = "duplicate_content_id_churn"
 GAP_STYLE_CHAIN_CYCLE = "style_chain_cycle"
 GAP_UNANCHORED_COMMENT = "unanchored_comment"
 GAP_DANGLING_COMMENT_PARENT = "dangling_comment_parent"
+GAP_NUMBERING_OUT_OF_RANGE = "numbering_value_out_of_range"
+GAP_INVALID_SYMBOL = "invalid_symbol_char"
+
+# --- limits on untrusted input (docs/input-robustness-fixes.md) ------------------
+# Past a ``MAX_*`` of the walk the document is refused; past a numbering one the label is
+# withheld or written in decimal and the gap says so. Read at call time.
+
+#: Nodes (paragraphs, tables, rows, cells, content controls, notes) in one document. A
+#: thousand-page document has some tens of thousands.
+MAX_NODES = 250_000
+#: Revisions, comments and comment markers together. A heavily redlined contract has some
+#: tens of thousands; each one is a record to store.
+MAX_MARKS = 250_000
+#: Characters summed over every node that contains them: a node inside five containers is
+#: held six times. Ten million characters of text in nested tables is about fifty million.
+MAX_CONTAINED_TEXT = 256 * 1024 * 1024
+#: Nested revision marks. Word nests two or three; every span copies the whole stack.
+MAX_REVISION_DEPTH = 32
+#: Move ranges open at once; each moved run searches them.
+MAX_OPEN_MOVE_RANGES = 1_000
+#: Characters in a ``w:lvlText``. Nine levels and their punctuation need about thirty.
+MAX_LEVEL_TEXT = 128
+#: Magnitude of a ``w:start`` / ``w:startOverride``. Word's dialog stops at 32767.
+MAX_START = 1_000_000
+#: The largest value written as Roman numerals; above it the label is decimal.
+MAX_ROMAN = 32_767
 
 #: ``w:lvlText``'s ``%N`` placeholder: the counter of level ``N - 1``.
 _PLACEHOLDER = re.compile(r"%([1-9]|1[0-9])")
@@ -308,14 +335,17 @@ def _text_of(element: etree._Element) -> str:
     return (element.text or "").replace("\r", _VERTICAL_TAB).replace("\n", _VERTICAL_TAB)
 
 
-def _sym_text(element: etree._Element) -> str:
+def _sym_text(element: etree._Element) -> str | None:
+    """The character a ``w:sym`` names, or ``None`` when it names no character."""
     char = wattr(element, "char")
     if not char:
         return ""
     try:
-        return chr(int(char, 16))
-    except ValueError:
-        return ""
+        code = int(char, 16)
+        # A lone surrogate is a ``str`` that cannot be encoded, so it cannot be stored.
+        return None if 0xD800 <= code <= 0xDFFF else chr(code)
+    except (ValueError, OverflowError):
+        return None
 
 
 def _first_w(element: etree._Element, local: str) -> etree._Element | None:
@@ -361,30 +391,35 @@ def _para_id(element: etree._Element) -> str | None:
     return element.get(f"{{{W14_NS}}}paraId") or None
 
 
-def _element_index(element: etree._Element) -> int:
+def _element_index(element: etree._Element, cache: dict[etree._Element, int]) -> int:
     """``element``'s index among its element siblings, counted in document order.
 
     Nothing is skipped: a skipped ``w:tbl`` still shifts the ``w:p`` after it, so an
-    index is a position in the *part's* XML, exactly as ``body[0]/p[5]`` reads.
+    index is a position in the *part's* XML, exactly as ``body[0]/p[5]`` reads. All the
+    siblings are numbered at the first ask, so a parent is scanned once and not once per child.
     """
+    found = cache.get(element)
+    if found is not None:
+        return found
     parent = element.getparent()
     if parent is None:
         return 0
     index = 0
     for sibling in parent:
-        if sibling is element:
-            return index
+        cache[sibling] = index
         if isinstance(sibling.tag, str):
             index += 1
-    return index
+    return cache[element]
 
 
-def _descent(element: etree._Element) -> list[tuple[str, int]]:
+def _descent(
+    element: etree._Element, cache: dict[etree._Element, int]
+) -> list[tuple[str, int]]:
     """``element``'s position: every ancestor's local name and index, root first."""
     record: list[tuple[str, int]] = []
     node: etree._Element | None = element
     while node is not None:
-        record.append((local_name(node), _element_index(node)))
+        record.append((local_name(node), _element_index(node, cache)))
         node = node.getparent()
     record.reverse()
     return record
@@ -395,6 +430,7 @@ class _PartStream:
 
     def __init__(self) -> None:
         self._pieces: list[str] = []
+        self._offsets: list[int] = []  # where each piece starts
         self._spans: list[ElementarySpan] = []
         self._length = 0
         self.paragraphs = 0
@@ -411,12 +447,14 @@ class _PartStream:
             self._spans[-1] = ElementarySpan(start=previous.start, end=end, stack=list(stack))
         else:
             self._spans.append(ElementarySpan(start=self._length, end=end, stack=list(stack)))
+        self._offsets.append(self._length)
         self._pieces.append(text)
         self._length = end
         self._open_stack = stack
 
     def terminate(self) -> None:
         self._spans.append(ElementarySpan(start=self._length, end=self._length + 1, stack=[]))
+        self._offsets.append(self._length)
         self._pieces.append(TERMINATOR)
         self._length += 1
         self._open_stack = None
@@ -429,6 +467,15 @@ class _PartStream:
     @property
     def text(self) -> str:
         return "".join(self._pieces)
+
+    def slice(self, start: int, end: int) -> str:
+        """``text[start:end]`` without joining the whole part."""
+        if start >= end:
+            return ""
+        first = bisect_right(self._offsets, start) - 1
+        last = bisect_right(self._offsets, end - 1)
+        offset = self._offsets[first]
+        return "".join(self._pieces[first:last])[start - offset : end - offset]
 
     @property
     def spans(self) -> list[ElementarySpan]:
@@ -447,6 +494,8 @@ class _Level:
     text: str
     start: int | None
     style: str | None = None
+    #: A start or a template past its limit: the level labels nothing, and the gap says so.
+    out_of_range: bool = False
 
 
 class _Numbering:
@@ -465,6 +514,7 @@ class _Numbering:
         self._numbers: dict[str, str] = {}
         self._levels: dict[tuple[str, int], _Level] = {}
         self._starts: dict[tuple[str, int], int] = {}
+        self._bad_starts: set[tuple[str, int]] = set()
         if part is not None and part.tree is not None:
             self._read(part.tree)
 
@@ -476,7 +526,13 @@ class _Numbering:
         level = self._levels.get((num_id, ilvl)) or self._abstracts.get(abstract, {}).get(ilvl)
         if level is None:
             return None
-        return _Level(level.format, level.text, self._starts.get((num_id, ilvl), level.start), level.style)
+        return _Level(
+            level.format,
+            level.text,
+            self._starts.get((num_id, ilvl), level.start),
+            level.style,
+            level.out_of_range or (num_id, ilvl) in self._bad_starts,
+        )
 
     def level_style(self, num_id: str, ilvl: int) -> str | None:
         """The style a ``(numId, ilvl)`` pair's level links by ``w:pStyle``, or ``None``.
@@ -533,8 +589,10 @@ class _Numbering:
             level = _level_of(_first_w(override, "lvl"))
             if level is not None:
                 self._levels[(num_id, ilvl)] = level
-            start = _int_or(_child_val(override, "startOverride"), None)
-            if start is not None:
+            start, bad = _start_of(_child_val(override, "startOverride"))
+            if bad:
+                self._bad_starts.add((num_id, ilvl))
+            elif start is not None:
                 self._starts[(num_id, ilvl)] = start
 
 
@@ -556,12 +614,24 @@ def _level_of(element: etree._Element | None) -> _Level | None:
     text = _child_val(element, "lvlText")
     if text is None:
         return None
+    start, bad = _start_of(_child_val(element, "start"))
+    bad = bad or len(text) > MAX_LEVEL_TEXT
     return _Level(
         format=_child_val(element, "numFmt") or "decimal",
-        text=text,
-        start=_int_or(_child_val(element, "start"), None),
+        text="" if bad else text,
+        start=start,
         style=_child_val(element, "pStyle"),
+        out_of_range=bad,
     )
+
+
+def _start_of(value: str | None) -> tuple[int | None, bool]:
+    """A start value, and whether it is a number past :data:`MAX_START`."""
+    number = _int_or(value, None)
+    if number is not None:
+        return (None, True) if abs(number) > MAX_START else (number, False)
+    # ``int`` itself refuses very long digit strings: that is out of range, not "absent".
+    return None, value is not None and value.strip().lstrip("+-").isdecimal()
 
 
 class _LabelCounter:
@@ -578,6 +648,8 @@ class _LabelCounter:
         self._numbering = numbering
         self._counters: dict[str, dict[int, int]] = {}
         self._starts: dict[tuple[str, int], int] = {}
+        #: Set when a label was withheld or changed because of a numbering limit.
+        self.out_of_range = False
 
     def label(self, num_id: str, ilvl: int) -> str | None:
         """The label of the next item at this level, or ``None`` when it has none.
@@ -590,6 +662,9 @@ class _LabelCounter:
         level = numbering.level(num_id, ilvl) if numbering is not None else None
         if level is None or level.format == "none":
             return None
+        if level.out_of_range:
+            self.out_of_range = True
+            return None
         key = (num_id, ilvl)
         if level.start is not None:
             self._starts[key] = level.start
@@ -600,10 +675,14 @@ class _LabelCounter:
             del values[deeper]
         if level.format == "bullet":
             return level.text
-        return _PLACEHOLDER.sub(
-            lambda match: _format_number(values.get(int(match.group(1)) - 1, 0), level.format),
-            level.text,
-        )
+        def number(match: re.Match[str]) -> str:
+            value = values.get(int(match.group(1)) - 1, 0)
+            if level.format in ("lowerRoman", "upperRoman") and value > MAX_ROMAN:
+                self.out_of_range = True
+                return str(value)
+            return _format_number(value, level.format)
+
+        return _PLACEHOLDER.sub(number, level.text)
 
 
 _ROMAN = (
@@ -793,6 +872,20 @@ class _CommentBody:
     part_id: str
     start: int
     end: int
+
+
+@dataclass
+class _Budget:
+    """What one document has spent against the limits, across all its parts."""
+
+    nodes: int = 0
+    text: int = 0
+    marks: int = 0
+
+    def mark(self) -> None:
+        self.marks += 1
+        if self.marks > MAX_MARKS:
+            raise OpcError(f"more than {MAX_MARKS} revisions, comments and comment markers")
 
 
 @dataclass
@@ -1015,8 +1108,9 @@ class _Walker:
         numbering: _Numbering | None = None,
         used_ids: set[str] | None = None,
         styles: Styles | None = None,
-        seen_revisions: dict[str, list[tuple[tuple[str, str | None], str]]] | None = None,
+        seen_revisions: dict[str, dict[tuple[str, str | None], str]] | None = None,
         comments: _Comments | None = None,
+        budget: _Budget | None = None,
     ) -> None:
         self._stream = stream
         self._part = part
@@ -1028,7 +1122,10 @@ class _Walker:
         # comment's range anchors into a part's union, so it can only be joined once every
         # part has been walked. ``None`` walks the part's text without joining anything.
         self._comments = comments
-        # w:id-based id -> [((author, date), final id)], shared across parts: one w:id is
+        self._budget = budget if budget is not None else _Budget()
+        # element -> its index among its siblings, filled a parent at a time.
+        self._indices: dict[etree._Element, int] = {}
+        # w:id-based id -> {(author, date): final id}, shared across parts: one w:id is
         # one revision only while it carries one author and date.
         self._seen_revisions = seen_revisions if seen_revisions is not None else {}
         self._hashes: dict[str, int] = {}
@@ -1047,6 +1144,7 @@ class _Walker:
         self._move_ranges: list[tuple[str | None, str | None, str]] = []
         # One flag per open field: has that field passed its ``separate``?
         self._fields: list[bool] = []
+        self._unseparated = 0  # the flags still False, so no text run has to count them
 
     def walk(self, root: etree._Element) -> None:
         self._note_unrecorded_revisions(root)
@@ -1113,8 +1211,11 @@ class _Walker:
         if broken:
             self.gaps.add(GAP_STYLE_CHAIN_CYCLE)
         label = self._labels.label(*numbered) if numbered is not None else None
+        if self._labels.out_of_range:
+            self.gaps.add(GAP_NUMBERING_OUT_OF_RANGE)
         self._stack = []
         self._fields = []
+        self._unseparated = 0
         self._scan = _RunScan()
         self._paragraph_mark_revisions(paragraph)
         self._open_node(kind, paragraph, style=style, level=level, label=label)
@@ -1137,6 +1238,7 @@ class _Walker:
         self._close_node()
         self._stack = []
         self._fields = []
+        self._unseparated = 0
         self._scan = None
         self._stream.terminate()
         # The paragraph is closed, so its terminator reaches its ancestors only: a
@@ -1188,6 +1290,8 @@ class _Walker:
                 ident, is_new = self._resolve_revision(child, local)
                 if is_new:
                     self._record_revision(child, local, ident)
+                if len(self._stack) >= MAX_REVISION_DEPTH:
+                    raise OpcError(f"revision marks nested more than {MAX_REVISION_DEPTH} deep")
                 self._stack.append(ident)
                 self._walk_inline(child, visible and local not in _HIDDEN_REVISIONS)
                 self._stack.pop()
@@ -1196,7 +1300,7 @@ class _Walker:
             elif local in _COMMENT_MARKERS:
                 self._comment_marker(local, child)
             elif local in ("t", "delText"):
-                if all(self._fields):
+                if not self._unseparated:
                     self._emit(_text_of(child))
             elif local == "fldChar":
                 self._fld_char(wattr(child, "fldCharType"))
@@ -1209,7 +1313,12 @@ class _Walker:
             elif local == "noBreakHyphen":
                 self._emit(_NO_BREAK_HYPHEN)
             elif local == "sym":
-                self._emit(_sym_text(child))
+                symbol = _sym_text(child)
+                if symbol is None:
+                    # Something is there; U+FFFD keeps its place and the gap names it.
+                    self.gaps.add(GAP_INVALID_SYMBOL)
+                    symbol = "\ufffd"
+                self._emit(symbol)
             elif local == "r":
                 # A run is ordinary content, so it is only *scanned* here: a run under a
                 # chained container (a hyperlink, a field) is still a run of this paragraph.
@@ -1237,6 +1346,11 @@ class _Walker:
 
     def _feed(self, text: str) -> None:
         """Give ``text`` to every open node: a container's text is the text under it."""
+        self._budget.text += len(text) * len(self._open)
+        if self._budget.text > MAX_CONTAINED_TEXT:
+            raise OpcError(
+                f"more than {MAX_CONTAINED_TEXT} characters of text across nested blocks"
+            )
         for frame in self._open:
             frame.pieces.append(text)
 
@@ -1249,6 +1363,9 @@ class _Walker:
         level: int | None = None,
         label: str | None = None,
     ) -> None:
+        self._budget.nodes += 1
+        if self._budget.nodes > MAX_NODES:
+            raise OpcError(f"more than {MAX_NODES} paragraphs, cells and other blocks")
         frame = _Frame(
             kind=kind,
             element=element,
@@ -1341,7 +1458,7 @@ class _Walker:
         ``word/header1.xml#p[0]``.
         """
         pointer = "/".join(
-            f"{local}[{index}]" for local, index in _descent(element)[1:]
+            f"{local}[{index}]" for local, index in _descent(element, self._indices)[1:]
         )
         return f"{self._part.name}#{pointer}" if pointer else self._part.name
 
@@ -1365,18 +1482,18 @@ class _Walker:
         """
         base = self._revision_id(element, local)
         key = (wattr(element, "author") or "", wattr(element, "date"))
-        entries = self._seen_revisions.setdefault(base, [])
-        for known, final in entries:
-            if known == key:
-                return final, False
+        entries = self._seen_revisions.setdefault(base, {})
+        if key in entries:
+            return entries[key], False
         final = base if not entries else f"{base}~{len(entries)}"
         if entries:
             self.gaps.add(GAP_REVISION_ID_COLLISION)
-        entries.append((key, final))
+        entries[key] = final
         return final, True
 
     def _record_revision(self, element: etree._Element, local: str, ident: str) -> None:
         """One raw revision fact: kind, author, date, ancestry and move group (2c)."""
+        self._budget.mark()
         self.revisions.append(
             Revision(
                 id=ident,
@@ -1441,10 +1558,11 @@ class _Walker:
         start = self._stream.length
         self._walk_block(comment)
         end = self._stream.length
-        if end > start and self._stream.text[end - 1] == TERMINATOR:
+        if end > start and self._stream.slice(end - 1, end) == TERMINATOR:
             end -= 1
         if self._comments is None:
             return
+        self._budget.mark()
         last = _last_w(comment, "p")
         self._comments.bodies.append(
             _CommentBody(
@@ -1453,7 +1571,7 @@ class _Walker:
                 initials=wattr(comment, "initials") or "",
                 date=wattr(comment, "date"),
                 para_id=_para_id(last) if last is not None else None,
-                text=self._stream.text[start:end],
+                text=self._stream.slice(start, end),
                 part_id=self._part.part_id,
                 start=start,
                 end=end,
@@ -1471,6 +1589,7 @@ class _Walker:
         """
         if self._comments is None:
             return
+        self._budget.mark()
         w_id = wattr(marker, "id")
         self._comments.markers.add(w_id)
         if w_id is None:
@@ -1493,6 +1612,8 @@ class _Walker:
         the ``w:id`` of the mark inside it.
         """
         if local in _MOVE_RANGE_START:
+            if len(self._move_ranges) >= MAX_OPEN_MOVE_RANGES:
+                raise OpcError(f"more than {MAX_OPEN_MOVE_RANGES} move ranges open at once")
             self._move_ranges.append(
                 (wattr(element, "id"), wattr(element, "name"), _MOVE_RANGE_START[local])
             )
@@ -1522,12 +1643,14 @@ class _Walker:
     def _fld_char(self, kind: str | None) -> None:
         if kind == "begin":
             self._fields.append(False)
+            self._unseparated += 1
         elif kind == "separate":
-            if self._fields:
+            if self._fields and not self._fields[-1]:
                 self._fields[-1] = True
+                self._unseparated -= 1
         elif kind == "end":
-            if self._fields:
-                self._fields.pop()
+            if self._fields and not self._fields.pop():
+                self._unseparated -= 1
 
 
 def _walk(
@@ -1535,8 +1658,9 @@ def _walk(
     numbering: _Numbering | None = None,
     used_ids: set[str] | None = None,
     styles: Styles | None = None,
-    seen_revisions: dict[str, list[tuple[tuple[str, str | None], str]]] | None = None,
+    seen_revisions: dict[str, dict[tuple[str, str | None], str]] | None = None,
     comments: _Comments | None = None,
+    budget: _Budget | None = None,
 ) -> tuple[UnionStream | None, set[str], list[Node], list[Revision], list[HeadingDecision]]:
     """One part's union stream, known-gap ids, node tree, revision facts and heading
     decisions (2a-2c + 4a).
@@ -1547,7 +1671,9 @@ def _walk(
     if part is None or part.tree is None:
         return None, set(), [], [], []
     stream = _PartStream()
-    walker = _Walker(stream, part, numbering, used_ids, styles, seen_revisions, comments)
+    walker = _Walker(
+        stream, part, numbering, used_ids, styles, seen_revisions, comments, budget
+    )
     walker.walk(part.tree)
     if not stream.paragraphs:
         # No ``w:p`` is no address space: neither a stream nor nodes that would address
@@ -1656,7 +1782,8 @@ def walk_document(package: Package) -> ParseResult:
     numbering = _Numbering(package.numbering)
     styles = Styles(package.styles)
     used_ids: set[str] = set()
-    seen_revisions: dict[str, list[tuple[tuple[str, str | None], str]]] = {}
+    seen_revisions: dict[str, dict[tuple[str, str | None], str]] = {}
+    budget = _Budget()
     comments = _Comments()
     streams: list[UnionStream] = []
     nodes: list[Node] = []
@@ -1665,7 +1792,7 @@ def walk_document(package: Package) -> ParseResult:
     gaps: set[str] = set()
     for part in _parts(package):
         stream, part_gaps, part_nodes, part_revisions, part_decisions = _walk(
-            part, numbering, used_ids, styles, seen_revisions, comments
+            part, numbering, used_ids, styles, seen_revisions, comments, budget
         )
         gaps |= part_gaps
         if stream is not None:

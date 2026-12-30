@@ -39,10 +39,11 @@ import json
 import sys
 from pathlib import Path
 
-from docextract_core import encode, to_json
+from docextract_core import CodecError, encode, to_json
 
 from .llm import DEFAULT_MODEL, client
 from .model import View
+from .opc import OpcError
 from .pipeline import DEFAULT_STORE, run, stored_hits
 from .store import Store
 from .summarize import summarize
@@ -151,16 +152,29 @@ def main(argv: list[str] | None = None) -> int:
         return _serve(Path(args.store), View(args.view), args.terms)
     for path, what in ((args.document, "document"), (args.terms, "term list")):
         if not Path(path).is_file():
-            print(f"wordextract: no {what} at {path}", file=sys.stderr)
+            print(f"wordextract: no {what} at {Path(path).name}", file=sys.stderr)
             return 2
 
-    record = run(
-        args.document,
-        args.terms,
-        store_root=args.store,
-        view=View(args.view),
-        run_id=args.run_id,
-    )
+    try:
+        record = run(
+            args.document,
+            args.terms,
+            store_root=args.store,
+            view=View(args.view),
+            run_id=args.run_id,
+        )
+    except OpcError as refused:
+        print(f"wordextract: cannot read the document: {refused}", file=sys.stderr)
+        return 2
+    except OSError as failed:
+        # ``str(failed)`` holds the full path.
+        name = Path(failed.filename).name if isinstance(failed.filename, str) else ""
+        print(f"wordextract: {failed.strerror or type(failed).__name__} {name}", file=sys.stderr)
+        return 2
+    except (CodecError, ValueError) as invalid:
+        # A term list that does not decode. The type only: the message quotes the file.
+        print(f"wordextract: cannot run ({type(invalid).__name__})", file=sys.stderr)
+        return 2
     if args.command == "summarize":
         try:
             summarizer = client(args.client)

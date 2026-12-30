@@ -113,3 +113,12 @@ chunk it merged into).
 `field_result_view_ancestry`, `w_cr_unspecified`, `empty_parts_unverified`,
 `renamed_part_unverified`, `strict_namespaces_unverified`. Each will be documented here
 by the slice that reports it.
+
+## Owned by the walker's input limits
+
+- **`numbering_value_out_of_range`** -- a `w:start` / `w:startOverride` past 1,000,000 in
+  magnitude, or a `w:lvlText` longer than 128 characters, so the paragraphs at that level are
+  list items with **no label**; or a Roman counter past 32,767, written in decimal. Only
+  labels are affected, never text. Recorded when such a level or value is used.
+- **`invalid_symbol_char`** -- a `w:sym` whose `w:char` is not a Unicode character (a
+  surrogate, past U+10FFFF, or not hexadecimal). U+FFFD stands where the symbol was.
