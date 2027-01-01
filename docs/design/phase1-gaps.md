@@ -48,7 +48,9 @@ slice that owns them lands; the full list is checked at Turn 9.
   (`w:pPr/w:rPr/w:del|ins`) is **not honored**: the break is retained in every view, so
   the paragraphs on either side are neither merged nor dropped, and Word's own break or
   merge is not reproduced. The mark itself is still a fact, recorded as a revision of its
-  own. Recorded whenever such a mark is met, even when its `w:id` was already seen.
+  own. The paragraphs on both sides name it (`Node.end_break_revisions` /
+  `start_break_revisions`; `paragraph-mark-note.md`). Recorded whenever such a mark is met, even
+  when its `w:id` was already seen.
 
 - **`revision_id_collision`** -- two revisions of the same kind shared one `w:id` but
   carried a different author or date. Word repeats one id across the runs of *one*

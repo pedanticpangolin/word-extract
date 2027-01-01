@@ -26,7 +26,9 @@ Formats (fixed -- they are what a versioned prompt is written against):
   by ``"\\n"`` in node order.
 * comment context follows the text: one line per comment the chunk holds, sorted by
   ``para_id``, ``[[comment by="<author>" date="<date>" resolved="<true|false|unknown>"]]<anchor
-  text> => <comment text>[[/comment]]`` (a newline in either text spans lines).
+  text> => <comment text>[[/comment]]`` (a newline in either text spans lines). ``<comment
+  text>`` is the body's **accepted** view (:func:`comment_text`), so words a tracked change
+  deleted from the comment are not in it; ``<anchor text>`` is the union text of the range.
 * the revision manifest follows that: one line per revision touching the chunk, ordered by
   its first span's union offset and then its id,
   ``[[revision id="..." kind="..." author="..." date="..." group="..."]]<text_excerpt>
@@ -124,7 +126,10 @@ def render_union_markup(
     revisions = {revision.id: revision for revision in parsed.revisions}
     parts = [
         _JOIN.join(_leaf_markup(stream, leaf, revisions) for leaf in leaves),
-        *(_comment_line(comment) for comment in _comments_in(parsed, leaves, stream, comments)),
+        *(
+            _comment_line(comment, comment_text(parsed, comment))
+            for comment in _comments_in(parsed, leaves, stream, comments)
+        ),
         *(_manifest_line(entry) for entry in pending_changes(parsed, chunk)),
     ]
     return _JOIN.join(part for part in parts if part)
@@ -319,14 +324,27 @@ def _terminators_only(stream: UnionStream, low: int, high: int) -> bool:
     )
 
 
-def _comment_line(comment: Comment) -> str:
+def comment_text(parsed: ParseResult, comment: Comment, view: View = View.ACCEPTED) -> str:
+    """A comment's own words in ``view``; its body paragraphs stay joined by ``"\\n"``.
+
+    ``Comment.text`` is the comments part's union text, where a tracked change reads as the
+    deleted and the inserted words run together. A comment with no ``text_span`` is one
+    whose part did not stream: it has no address to project, so its stored text is returned.
+    """
+    address = comment.text_span
+    if address is None:
+        return comment.text
+    return project(_stream(parsed, address.part_id), view, address.start, address.end).text
+
+
+def _comment_line(comment: Comment, text: str) -> str:
     attributes = [f' by="{_attr(comment.author)}"']
     if comment.date is not None:
         attributes.append(f' date="{_attr(comment.date)}"')
     attributes.append(f' resolved="{_RESOLVED[comment.resolved]}"')
     return (
         f"[[comment{''.join(attributes)}]]"
-        f"{_text(comment.anchor_text)} => {_text(comment.text)}[[/comment]]"
+        f"{_text(comment.anchor_text)} => {_text(text)}[[/comment]]"
     )
 
 
@@ -385,6 +403,7 @@ __all__ = [
     "RENDER_VERSION",
     "chunk_leaves",
     "chunk_text",
+    "comment_text",
     "comments_in",
     "leaf_text",
     "part_stream",

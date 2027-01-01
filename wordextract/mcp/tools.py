@@ -136,6 +136,8 @@ def register_tools(mcp: FastMCP, backend: Backend, settings: Settings) -> None:
         carries its citation: a ``comment:<para_id>`` address with union spans and a
         null view, because a comment anchor is a union address rather than text in any
         one view -- the row's ``section_path`` states where it sits instead.
+        ``text`` is the comment body in the accepted view (words a tracked change
+        deleted from it are not in it); ``anchor_text`` is the union text of the range.
         """
         return backend.as_json(
             await _read(

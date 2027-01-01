@@ -148,6 +148,13 @@ class Node:
     occurrence_index: int = 0
     host_node_id: str | None = None
     section_path: list[str] = field(default_factory=list)
+    #: The revision ids on the paragraph mark that **ends the preceding paragraph** of the
+    #: same story, so a tracked break insertion or deletion touches this paragraph's start.
+    #: Set on paragraph-like nodes only; ``[]`` on containers (read their descendants).
+    start_break_revisions: list[str] = field(default_factory=list)
+    #: The revision ids on this paragraph's **own** mark (``w:pPr/w:rPr/w:ins|del|moveFrom|
+    #: moveTo``): the break at its end. The views do not apply it (``paragraph_mark_revision``).
+    end_break_revisions: list[str] = field(default_factory=list)
 
 
 @dataclass(frozen=True)

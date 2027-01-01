@@ -70,7 +70,9 @@ for the text under it. Nothing is synthesized: a ``w:del`` is never paired with 
 ``w:ins``. A deleted or inserted **paragraph mark** (``w:pPr/w:rPr/w:del|ins``) is a
 fact like any other, and because its effect is not honored -- the break is retained in
 every view -- the omission is recorded as the loud ``paragraph_mark_revision`` gap
-(``text-model-spec.md`` section 7).
+(``text-model-spec.md`` section 7). The mark's revision ids are also written on the two
+paragraph nodes it separates (``Node.end_break_revisions`` on the paragraph that holds
+the mark, ``Node.start_break_revisions`` on the one that follows it in the same story).
 
 2d adds the comment facts. A comment's **anchor** is the union span its
 ``w:commentRangeStart`` ... ``w:commentRangeEnd`` pair brackets -- by document position,
@@ -387,6 +389,25 @@ def _int_or(value: str | None, default: int | None) -> int | None:
         return int(value)
     except ValueError:
         return default
+
+
+def _rows(element: etree._Element):
+    """A table's own ``w:tr`` elements, through row-level content controls and ``customXml``."""
+    for child in element:
+        if is_w(child, "tr"):
+            yield child
+        elif is_w(child, "sdt") or is_w(child, "sdtContent") or is_w(child, "customXml"):
+            yield from _rows(child)
+
+
+def _tracked_table(table: etree._Element) -> bool:
+    """Whether every row is itself inserted or deleted, so a view of the file has no table."""
+    rows = list(_rows(table))
+    return bool(rows) and all(
+        (properties := _first_w(row, "trPr")) is not None
+        and (_first_w(properties, "ins") is not None or _first_w(properties, "del") is not None)
+        for row in rows
+    )
 
 
 def _para_id(element: etree._Element) -> str | None:
@@ -849,6 +870,8 @@ class _Frame:
     stability: IdStability = IdStability.PATH
     occurrence: int = 0
     firing: RuleFiring | None = None
+    start_break: list[str] = field(default_factory=list)
+    end_break: list[str] = field(default_factory=list)
 
     @property
     def own_text(self) -> str:
@@ -1151,6 +1174,8 @@ class _Walker:
         # The heading decisions of this part's paragraph-like nodes, in document order (4a).
         self.decisions: list[HeadingDecision] = []
         self.gaps: set[str] = set()
+        # The revision ids on the previous paragraph's mark, for the next paragraph's start.
+        self._break_carry: list[str] = []
         self._noid = 0
         self._stack: list[str] = []
         # The open paragraph's run scan, while its content is walked (4a).
@@ -1206,10 +1231,22 @@ class _Walker:
                 self._note_skipped(child)
 
     def _walk_container(self, element: etree._Element) -> None:
-        """Open the node an element makes, walk its content, close it (2b)."""
-        self._open_node(_KINDS_BY_LOCAL[local_name(element)], element)
+        """Open the node an element makes, walk its content, close it (2b).
+
+        A paragraph break never joins text across a table, cell or note boundary, so the
+        carried break is dropped on the way in and out. A content control is transparent to
+        it, and so is a table every row of which is tracked as inserted or deleted.
+        """
+        kind = _KINDS_BY_LOCAL[local_name(element)]
+        carried = self._break_carry
+        if kind is not NodeKind.SDT:
+            self._break_carry = []
+        self._open_node(kind, element)
         self._walk_block(element)
         self._close_node()
+        if kind is not NodeKind.SDT:
+            crosses = kind is NodeKind.TABLE and _tracked_table(element)
+            self._break_carry = carried if crosses else []
 
     def _walk_paragraph(
         self, paragraph: etree._Element, *, list_continuation: bool = False
@@ -1234,8 +1271,11 @@ class _Walker:
         self._unseparated = 0
         self._suppressed = False
         self._scan = _RunScan()
-        self._paragraph_mark_revisions(paragraph)
+        marks = self._paragraph_mark_revisions(paragraph)
         self._open_node(kind, paragraph, style=style, level=level, label=label)
+        self._open[-1].start_break = self._break_carry
+        self._open[-1].end_break = marks
+        self._break_carry = marks
         self._walk_inline(paragraph)
         if self._unseparated and self._suppressed:
             # A field still waiting for its ``separate`` took text with it.
@@ -1433,6 +1473,8 @@ class _Walker:
                 child_ids=[child.ident for child in frame.children],
                 id_stability=frame.stability,
                 occurrence_index=frame.occurrence,
+                start_break_revisions=list(frame.start_break),
+                end_break_revisions=list(frame.end_break),
             )
         )
         if frame.firing is not None:
@@ -1544,18 +1586,20 @@ class _Walker:
                     self.gaps.add(GAP_UNRECORDED_REVISION_KIND)
                     return
 
-    def _paragraph_mark_revisions(self, paragraph: etree._Element) -> None:
+    def _paragraph_mark_revisions(self, paragraph: etree._Element) -> list[str]:
         """A ``w:pPr/w:rPr`` revision is a fact; its effect is not honored (2c).
 
         A deleted or inserted paragraph mark would add, remove or merge a terminator.
         The break is retained in every view, so *deciding* to retain it is the loud
         ``paragraph_mark_revision`` gap (``text-model-spec.md`` section 7), recorded
-        here whether or not the mark's own id was already seen.
+        here whether or not the mark's own id was already seen. Returns the ids on this
+        paragraph's mark, in document order.
         """
         p_pr = _first_w(paragraph, "pPr")
         r_pr = _first_w(p_pr, "rPr") if p_pr is not None else None
         if r_pr is None:
-            return
+            return []
+        marks: dict[str, None] = {}
         for child in r_pr:
             if not isinstance(child.tag, str):
                 continue
@@ -1565,6 +1609,8 @@ class _Walker:
                 ident, is_new = self._resolve_revision(child, local)
                 if is_new:
                     self._record_revision(child, local, ident)
+                marks[ident] = None
+        return list(marks)
 
     def _walk_comment(self, comment: etree._Element) -> None:
         """One ``w:comment``: its content as ordinary nodes, and its own text (2d).
@@ -1578,7 +1624,9 @@ class _Walker:
         the comment's own words are addressable in a part no document node addresses.
         """
         start = self._stream.length
+        self._break_carry = []  # each comment is its own story
         self._walk_block(comment)
+        self._break_carry = []
         end = self._stream.length
         if end > start and self._stream.slice(end - 1, end) == TERMINATOR:
             end -= 1

@@ -84,6 +84,10 @@ Outside pytest the packages must be importable: either `pip install -e` as above
   `docs/design/phase2-gaps.md`).
   No real provider is wired: a client is named on the
   command line and configured outside the repo.
+- **Issue #5** (`docs/design/paragraph-mark-note.md`): paragraph nodes name tracked paragraph-mark
+  changes (`start_break_revisions` / `end_break_revisions`; views still keep the break), and
+  `get_comments`, `get_chunk` and the markup's comment line show comment bodies in the accepted
+  view. Parser 4, schema 8, render 4. The hub has not taken it up yet.
 
 ## Rules that are easy to break (each was a real defect once)
 

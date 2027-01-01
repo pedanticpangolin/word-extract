@@ -45,7 +45,7 @@ stored artifact, so no behavior the ledger fingerprints moves -- only ``catalog`
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Sequence
 
 from docextract_core import CodecError
@@ -77,7 +77,7 @@ from .rank import (
     rank,
     resolve_group,
 )
-from .render import chunk_text, comments_in, render_union_markup
+from .render import chunk_text, comment_text, comments_in, render_union_markup
 from .store import Store
 from .terms import TermRegistry, load_registry, registry_hashes
 
@@ -181,7 +181,8 @@ class ChunkRow:
     revision and comment markup (:func:`~wordextract.render.render_union_markup`), the
     same bytes the summarizer reads. ``node_ids`` are the chunk's members (the chunker's
     node order) and ``comments`` are the chunk's by the chunker's containment rule,
-    exactly the ones ``markup`` cites. ``pending_changes`` is the manifest
+    exactly the ones ``markup`` cites; each one's ``text`` is the body's accepted view,
+    whatever ``view`` was asked for. ``pending_changes`` is the manifest
     :func:`~wordextract.pending.pending_changes` computes for this chunk -- the same
     entries a summary record carries -- empty when no revision touches the chunk, never
     a None that would read as "not evaluated" for a chunk the parse read fine. Both renderings come from the one stored parse, so a chunk whose
@@ -203,6 +204,9 @@ class ChunkRow:
 @dataclass(frozen=True)
 class CommentRow:
     """One comment record (D4): identity, threading, and where it sits.
+
+    ``text`` is the comment body in the **accepted** view; ``anchor_text`` is the union text
+    of the anchored range, as stored.
 
     ``comment_id`` is the ``comment:<para_id>`` reference a citation and a hit use.
     ``threading_status`` and ``resolved`` are stored facts, never re-derived: absent
@@ -682,7 +686,7 @@ def _comment_row(
         threading_status=comment.threading_status,
         resolved=comment.resolved,
         anchor_text=comment.anchor_text,
-        text=comment.text,
+        text=comment_text(parsed, comment),
         section_path=tuple(section_of(parsed, node_id)) if node_id else (),
         citation=Citation(
             document_id=entry.document_id,
@@ -947,7 +951,10 @@ def get_chunk(
         node_ids=tuple(chunk.node_ids),
         text=chunk_text(parsed, chunk, wanted),
         markup=render_union_markup(parsed, chunk),
-        comments=tuple(comments_in(parsed, chunk)),
+        comments=tuple(
+            replace(comment, text=comment_text(parsed, comment))
+            for comment in comments_in(parsed, chunk)
+        ),
         pending_changes=tuple(pending_changes(parsed, chunk)),
         citation=Citation(
             document_id=stored.entry.document_id,

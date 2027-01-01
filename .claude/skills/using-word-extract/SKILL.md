@@ -58,6 +58,8 @@ Re-running on identical bytes is a no-op (every artifact reports `hit`). From Py
   `textbox` (text-box text is not searched), `paragraph_mark_revision`, `unrecorded_revision_kind`
   (tracked formatting), `unanchored_comment`, `revision_id_collision`. Meanings are in
   `docs/design/phase1-gaps.md`.
+- **Paragraph-mark changes** are not applied by the views. A paragraph node with a non-empty
+  `start_break_revisions` or `end_break_revisions` may be part of a longer line; say so.
 - **Comment threading** is `verified`, `absent` or `unknown`. `absent`/`unknown` never means
   "no replies".
 - **Nothing is verified against a Word-saved document yet** (`w14:paraId` identity, threading,

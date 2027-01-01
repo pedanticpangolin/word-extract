@@ -210,7 +210,8 @@ view string, so it is a `textmodel_version` bump, not a silent edit.
 **Not honored: paragraph-mark revisions.** `w:pPr/w:rPr/w:del|ins` neither adds,
 removes nor merges a terminator: the break is retained in both views, the
 affected nodes are flagged, and a loud `known_gap: paragraph_mark_revision` is
-recorded (§8). Offsets are stable across views **within** one
+recorded (§8); the flags are `Node.start_break_revisions` and
+`Node.end_break_revisions` (`paragraph-mark-note.md`). Offsets are stable across views **within** one
 `textmodel_version`; the union is **not** the cross-version diff mechanism —
 that is what `Node.id` identity (D3) is for.
 

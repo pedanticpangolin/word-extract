@@ -13,7 +13,7 @@ from docextract_core import sha256_json
 from .stem import STEM_ALGORITHM_VERSION
 
 TEXTMODEL_VERSION = "2"
-SPEC_PARSER_VERSION = "3"
+SPEC_PARSER_VERSION = "4"
 HEADING_RULESET_VERSION = "2"
 CHUNKER_VERSION = "1"
 #: The matcher's own version, with the vendored stemmer's version nested inside it (6b): a
@@ -29,7 +29,8 @@ OUTPUT_SCHEMA_VERSION = "1"
 #: moves with it, even where the corpus bytes are unchanged. Bump it when the format
 #: changes; it is not part of a summary key (the bytes are), so the bump is a signal to the
 #: ledger and to a reviewer, not a key member. 3: ``[[`` in document text is escaped.
-RENDER_VERSION = "3"
+#: 4: the comment line carries the comment body's accepted view, not its union text.
+RENDER_VERSION = "4"
 #: The version of the ``pending_changes`` derivation itself (Phase 2, Turn 2): which
 #: revisions a chunk's entries list, in what order, with what excerpt truncation. Like
 #: ``RENDER_VERSION`` it is a ledger/reviewer signal, not a key member -- a summary's key is
